@@ -2,14 +2,17 @@ name: Raport zilnic
 
 on:
   schedule:
-    # Ora 06:20, 13:00 și 16:50 în Cehia/România (ora de vară și ora de iarnă).
-    # Șase cron-uri; garda de mai jos decide după ora locală reală, nu după cron.
+    # Ore țintă (Cehia/România): 06:20, 13:00 și 16:50, vară și iarnă (primele 6 cron-uri, în UTC).
+    # GitHub poate întârzia sau chiar sări peste rulările programate (mai ales în zilele aglomerate),
+    # de aceea există și un cron „de recuperare” la fiecare oră. Garda de mai jos publică doar dacă
+    # ediția cuvenită (ultima oră țintă trecută) nu a fost încă publicată.
     - cron: '20 4 * * *'
     - cron: '20 5 * * *'
     - cron: '0 11 * * *'
     - cron: '0 12 * * *'
     - cron: '50 14 * * *'
     - cron: '50 15 * * *'
+    - cron: '35 5-19 * * *'
   workflow_dispatch:   # buton „Run workflow” pentru rulare manuală oricând
 
 permissions:
@@ -23,7 +26,7 @@ jobs:
   raport:
     runs-on: ubuntu-latest
     steps:
-      - name: Decide dacă rulăm acum (ora de vară / iarnă)
+      - name: Decide dacă rulăm acum (recuperează și rulările întârziate)
         id: gate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -31,26 +34,36 @@ jobs:
           CRON_NAME: ${{ github.event.schedule }}
           REPO: ${{ github.repository }}
         run: |
-          H=$(TZ=Europe/Prague date +%H)
-          H=$((10#$H))
+          export TZ=Europe/Prague
+          NOW=$(date +%s)
+          H=$((10#$(date +%H)))
+          DAY=$(date +%F)
           RUN=yes
-          AGE=n/a
+          SLOT=manual
+          ED=$([ "$H" -lt 15 ] && echo morning || echo evening)
           if [ "$EVENT_NAME" = "schedule" ]; then
             RUN=no
-            if { [ "$H" -ge 6 ] && [ "$H" -lt 8 ]; } || { [ "$H" -ge 13 ] && [ "$H" -lt 15 ]; } || { [ "$H" -ge 16 ] && [ "$H" -lt 18 ]; }; then
+            SLOT=none
+            SLOT_TS=0
+            for S in 16:50 13:00 06:20; do
+              TS=$(date -d "$DAY $S" +%s)
+              if [ "$NOW" -ge "$TS" ]; then SLOT=$S; SLOT_TS=$TS; break; fi
+            done
+            if [ "$SLOT_TS" -gt 0 ]; then
+              ED=$([ "$SLOT" = "16:50" ] && echo evening || echo morning)
               LAST=$(gh api "repos/$REPO/commits/gh-pages" --jq .commit.committer.date 2>/dev/null) || LAST=""
-              case "$LAST" in 20??-??-??T*Z) ;; *) LAST=1970-01-01T00:00:00Z ;; esac
-              AGE=$(( $(date +%s) - $(date -d "$LAST" +%s) ))
-              if [ "$AGE" -gt 10800 ]; then RUN=yes; fi
+              case "$LAST" in 20??-??-??T*Z) LAST_TS=$(date -d "$LAST" +%s) ;; *) LAST_TS=0 ;; esac
+              if [ "$LAST_TS" -lt "$SLOT_TS" ]; then RUN=yes; fi
             fi
           fi
-          echo "event=$EVENT_NAME cron='$CRON_NAME' ora_Praga=${H}h ultima_publicare_acum=${AGE}s -> run=$RUN"
+          echo "event=$EVENT_NAME cron='$CRON_NAME' ora_Praga=$(date +%H:%M) ultima_ora_tinta=$SLOT editie=$ED -> run=$RUN"
           echo "run=$RUN" >> "$GITHUB_OUTPUT"
+          echo "edition=$ED" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         if: steps.gate.outputs.run == 'yes'
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         if: steps.gate.outputs.run == 'yes'
         with:
           python-version: '3.12'
@@ -65,10 +78,8 @@ jobs:
         env:
           ICAL_URLS: ${{ secrets.ICAL_URLS }}
           PAGE_PASSWORD: ${{ secrets.PAGE_PASSWORD }}
-        run: |
-          H=$(TZ=Europe/Prague date +%H)
-          if [ "$((10#$H))" -lt 15 ]; then ED=morning; else ED=evening; fi
-          python run_report.py --edition "$ED"
+          EDITION: ${{ steps.gate.outputs.edition }}
+        run: python run_report.py --edition "$EDITION"
 
       - name: Publică pagina (ramura gh-pages)
         if: steps.gate.outputs.run == 'yes'
@@ -82,12 +93,12 @@ jobs:
         if: steps.gate.outputs.run == 'yes'
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          EDITION: ${{ steps.gate.outputs.edition }}
         run: |
           OWNER=$(echo "$GITHUB_REPOSITORY_OWNER" | tr 'A-Z' 'a-z')
           PAGE_URL="https://${OWNER}.github.io/${GITHUB_REPOSITORY#*/}/"
           [ -n "$NTFY_TOPIC" ] || { echo "NTFY_TOPIC nesetat – sar peste notificare"; exit 0; }
-          H=$(TZ=Europe/Prague date +%H)
-          if [ "$((10#$H))" -lt 15 ]; then T="☕ Raportul de zi e gata"; else T="🌙 Raportul de seară e gata"; fi
+          if [ "$EDITION" = "morning" ]; then T="☕ Raportul de zi e gata"; else T="🌙 Raportul de seară e gata"; fi
           jq -n --arg topic "$NTFY_TOPIC" --arg title "$T" --arg msg "$(cat site/summary.txt)" --arg url "$PAGE_URL" \
             '{topic:$topic,title:$title,message:$msg,click:$url,tags:["coffee"],actions:[{action:"view",label:"Deschide",url:$url}]}' \
             | curl -sf -H "Content-Type: application/json" -d @- https://ntfy.sh
