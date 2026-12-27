@@ -2,17 +2,17 @@ name: Raport zilnic
 
 on:
   schedule:
-    # Ore țintă (Cehia/România): 06:20, 13:00 și 16:50, vară și iarnă (primele 6 cron-uri, în UTC).
-    # GitHub poate întârzia sau chiar sări peste rulările programate (mai ales în zilele aglomerate),
-    # de aceea există și un cron „de recuperare” la fiecare oră. Garda de mai jos publică doar dacă
+    # Ore țintă (Cehia/România): 06:20, 13:00 și 16:50, vară și iarnă (în UTC, câte două cron-uri pe slot).
+    # Minutele sunt „ciudate” (nu :00 / :30) pentru că GitHub întârzie și sare cel mai des peste rulările
+    # de la începutul orei. Ultimul cron e de recuperare, în fiecare oră. Garda de mai jos publică doar dacă
     # ediția cuvenită (ultima oră țintă trecută) nu a fost încă publicată.
-    - cron: '20 4 * * *'
-    - cron: '20 5 * * *'
-    - cron: '0 11 * * *'
-    - cron: '0 12 * * *'
-    - cron: '50 14 * * *'
-    - cron: '50 15 * * *'
-    - cron: '35 5-19 * * *'
+    - cron: '23 4 * * *'
+    - cron: '23 5 * * *'
+    - cron: '7 11 * * *'
+    - cron: '7 12 * * *'
+    - cron: '53 14 * * *'
+    - cron: '53 15 * * *'
+    - cron: '41 5-19 * * *'
   workflow_dispatch:   # buton „Run workflow” pentru rulare manuală oricând
 
 permissions:
@@ -25,6 +25,7 @@ concurrency:
 jobs:
   raport:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Decide dacă rulăm acum (recuperează și rulările întârziate)
         id: gate
@@ -40,23 +41,38 @@ jobs:
           DAY=$(date +%F)
           RUN=yes
           SLOT=manual
+          SLOT_TS=0
+          LAST_TS=0
+          REASON="rulare manuală"
           ED=$([ "$H" -lt 15 ] && echo morning || echo evening)
           if [ "$EVENT_NAME" = "schedule" ]; then
             RUN=no
             SLOT=none
-            SLOT_TS=0
+            REASON="încă nu a trecut nicio oră țintă azi (prima e 06:20)"
             for S in 16:50 13:00 06:20; do
               TS=$(date -d "$DAY $S" +%s)
               if [ "$NOW" -ge "$TS" ]; then SLOT=$S; SLOT_TS=$TS; break; fi
             done
             if [ "$SLOT_TS" -gt 0 ]; then
               ED=$([ "$SLOT" = "16:50" ] && echo evening || echo morning)
-              LAST=$(gh api "repos/$REPO/commits/gh-pages" --jq .commit.committer.date 2>/dev/null) || LAST=""
-              case "$LAST" in 20??-??-??T*Z) LAST_TS=$(date -d "$LAST" +%s) ;; *) LAST_TS=0 ;; esac
-              if [ "$LAST_TS" -lt "$SLOT_TS" ]; then RUN=yes; fi
+              LAST=""
+              for TRY in 1 2 3; do
+                LAST=$(gh api "repos/$REPO/commits/gh-pages" --jq .commit.committer.date 2>/dev/null) && break
+                LAST=""; sleep 5
+              done
+              case "$LAST" in
+                20??-??-??T*Z) LAST_TS=$(date -d "$LAST" +%s) ;;
+                *) LAST_TS=0; echo "AVERTISMENT: nu am putut citi ultima publicare (gh api); presupun că nu s-a publicat" ;;
+              esac
+              if [ "$LAST_TS" -lt "$SLOT_TS" ]; then
+                RUN=yes; REASON="ediția de la $SLOT nu e publicată încă"
+              else
+                REASON="ediția de la $SLOT e deja publicată (ultima publicare: $(date -d "@$LAST_TS" +%d.%m\ %H:%M))"
+              fi
             fi
           fi
-          echo "event=$EVENT_NAME cron='$CRON_NAME' ora_Praga=$(date +%H:%M) ultima_ora_tinta=$SLOT editie=$ED -> run=$RUN"
+          echo "event=$EVENT_NAME cron='$CRON_NAME' acum=$(date +%d.%m\ %H:%M) NOW=$NOW slot=$SLOT SLOT_TS=$SLOT_TS LAST_TS=$LAST_TS editie=$ED"
+          echo "-> run=$RUN ($REASON)"
           echo "run=$RUN" >> "$GITHUB_OUTPUT"
           echo "edition=$ED" >> "$GITHUB_OUTPUT"
 
@@ -91,6 +107,7 @@ jobs:
 
       - name: Trimite notificare pe telefon
         if: steps.gate.outputs.run == 'yes'
+        continue-on-error: true   # o eroare de notificare nu trebuie să strice un raport deja publicat
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           EDITION: ${{ steps.gate.outputs.edition }}
@@ -99,6 +116,8 @@ jobs:
           PAGE_URL="https://${OWNER}.github.io/${GITHUB_REPOSITORY#*/}/"
           [ -n "$NTFY_TOPIC" ] || { echo "NTFY_TOPIC nesetat – sar peste notificare"; exit 0; }
           if [ "$EDITION" = "morning" ]; then T="☕ Raportul de zi e gata"; else T="🌙 Raportul de seară e gata"; fi
-          jq -n --arg topic "$NTFY_TOPIC" --arg title "$T" --arg msg "$(cat site/summary.txt)" --arg url "$PAGE_URL" \
+          MSG="Raportul tău e gata"
+          [ -s site/summary.txt ] && MSG="$(cat site/summary.txt)"
+          jq -n --arg topic "$NTFY_TOPIC" --arg title "$T" --arg msg "$MSG" --arg url "$PAGE_URL" \
             '{topic:$topic,title:$title,message:$msg,click:$url,tags:["coffee"],actions:[{action:"view",label:"Deschide",url:$url}]}' \
-            | curl -sf -H "Content-Type: application/json" -d @- https://ntfy.sh
+            | curl -sS --retry 3 --retry-delay 5 -o /dev/null -w "ntfy: HTTP %{http_code}\n" -H "Content-Type: application/json" -d @- https://ntfy.sh
