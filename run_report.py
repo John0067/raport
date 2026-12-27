@@ -10,7 +10,8 @@ Ce face în plus față de generate.py:
    4. reîncercări cu pauză crescătoare la „429 Too Many Requests” / erori de server / timeout
       (respectă Retry-After), cu pauză între cererile către Google News și un User-Agent de browser;
    5. dacă o categorie rămâne goală, se afișează ultimele știri bune (max. 30 h);
-   6. avertismentele identice se afișează o singură dată, iar „429” apare scurt, nu ca text brut.
+   6. sfinții zilei: dacă Wikipedia dă 429, se refolosesc datele aceleiași zile salvate la rularea anterioară;
+   7. avertismentele identice se afișează o singură dată, iar „429” apare scurt, nu ca text brut.
   Cache-urile (weather_cache.json, news_cache.json) se publică în site/ și se citesc la rularea următoare.
 
 Rulare: python run_report.py   (aceleași opțiuni ca generate.py: --demo, --edition, --out)
@@ -31,12 +32,14 @@ DAILY = ("weather_code,temperature_2m_max,temperature_2m_min,apparent_temperatur
          "wind_speed_10m_max,uv_index_max,sunrise,sunset")
 BROWSER_UA = {"User-Agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
                              "Chrome/124.0 Safari/537.36 RaportZilnic/2.0")}
+WIKI_UA = {"User-Agent": "RaportZilnic/2.0 (https://github.com/John0067/raport; raport personal zilnic) python-urllib"}
 TIMEOUT = 45          # secunde per cerere de vreme
 TRIES = 4             # încercări per cerere
 MAX_AGE_H = 36        # vârsta maximă a unui oraș luat din cache
 NEWS_MAX_AGE_H = 30   # vârsta maximă a unei categorii de știri luate din cache
 GNEWS_GAP = 2.0       # secunde minime între două cereri către Google News
-RETRY_BUDGET = [300]  # secunde totale de așteptare permise pentru reîncercările la știri
+RETRY_BUDGET = {}     # secunde de așteptare rămase pentru reîncercări, separat pentru fiecare site
+BUDGET_PER_HOST = 150
 
 
 def log(msg):
@@ -68,6 +71,7 @@ def polite_get(url, timeout=20):
             if gap > 0:
                 time.sleep(gap)
             _gnews_last[0] = time.time()
+        generate.UA = WIKI_UA if "wikipedia.org" in url else BROWSER_UA   # Wikimedia cere un UA descriptiv
         try:
             return ORIG_GET(url, timeout)
         except urllib.error.HTTPError as e:
@@ -81,9 +85,11 @@ def polite_get(url, timeout=20):
             if i == 3:
                 raise
             delay = 4 * (i + 1)
-        if RETRY_BUDGET[0] < delay:
+        host = urllib.parse.urlparse(url).netloc
+        left = RETRY_BUDGET.setdefault(host, BUDGET_PER_HOST)
+        if left < delay:
             raise err
-        RETRY_BUDGET[0] -= delay
+        RETRY_BUDGET[host] = left - delay
         log(f"{url[:60]}…: {str(err)[:60]} – reîncerc peste {delay}s")
         time.sleep(delay)
     raise err
@@ -243,6 +249,24 @@ def main():
         return items
     generate.fetch_news_category = fetch_news_category
 
+    # — sfinții zilei: dacă Wikipedia nu răspunde, refolosesc datele aceleiași zile din rularea anterioară
+    scache = load_published("saints_cache.json")
+    s_fresh = {}
+    orig_saints = generate.fetch_sarbatori_ro
+
+    def fetch_sarbatori_ro(d):
+        try:
+            items = orig_saints(d)
+            s_fresh.update(date=d.isoformat(), items=[list(x) for x in items])
+            return items
+        except Exception:
+            if scache.get("date") == d.isoformat() and scache.get("items"):
+                log("sfinții zilei: folosesc datele salvate azi")
+                s_fresh.update(scache)
+                return [tuple(x) for x in scache["items"]]
+            raise
+    generate.fetch_sarbatori_ro = fetch_sarbatori_ro
+
     generate.build(args)
 
     # — salvez cache-urile pentru rularea următoare
@@ -254,6 +278,8 @@ def main():
     nkeep = {k: v for k, v in ncache.items() if age_hours(v.get("fetched", "1970-01-01T00:00:00+00:00"), now_utc) <= 7 * 24}
     nkeep.update(n_fresh)
     (out / "news_cache.json").write_text(json.dumps(nkeep, ensure_ascii=False), encoding="utf-8")
+    if s_fresh:
+        (out / "saints_cache.json").write_text(json.dumps(s_fresh, ensure_ascii=False), encoding="utf-8")
     log(f"gata: vreme {len(w_fresh)}/{len(locs)} proaspete · știri {len(n_fresh)} categorii")
 
 
