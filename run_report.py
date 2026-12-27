@@ -1,35 +1,46 @@
 #!/usr/bin/env python3
-"""Rulează generate.py cu descărcarea vremii mai robustă.
+"""Rulează generate.py cu surse mai robuste (vreme + știri).
 
-Problema rezolvată: o singură cerere eșuată (ex. „SSL handshake timed out”) făcea ca un oraș
-să dispară din raport. Acum:
-  1. toate orașele se cer într-o singură cerere către Open-Meteo, cu până la 4 încercări;
-  2. dacă cererea grupată pică, se încearcă fiecare oraș separat, tot cu reîncercări;
-  3. dacă un oraș tot nu merge, se folosesc ultimele date bune (max. 36 h), iar în subsol apare un avertisment;
-  4. la fiecare rulare se salvează site/weather_cache.json, ca să existe date de rezervă data viitoare.
+Ce face în plus față de generate.py:
+  VREME
+   1. toate orașele într-o singură cerere către Open-Meteo, cu până la 4 încercări;
+   2. dacă pică, fiecare oraș separat, tot cu reîncercări;
+   3. dacă un oraș tot nu merge, ultimele date bune (max. 36 h) + avertisment în subsol.
+  ȘTIRI
+   4. reîncercări cu pauză crescătoare la „429 Too Many Requests” / erori de server / timeout
+      (respectă Retry-After), cu pauză între cererile către Google News și un User-Agent de browser;
+   5. dacă o categorie rămâne goală, se afișează ultimele știri bune (max. 30 h);
+   6. avertismentele identice se afișează o singură dată, iar „429” apare scurt, nu ca text brut.
+  Cache-urile (weather_cache.json, news_cache.json) se publică în site/ și se citesc la rularea următoare.
 
 Rulare: python run_report.py   (aceleași opțiuni ca generate.py: --demo, --edition, --out)
 """
-import argparse, json, os, sys, time, urllib.parse
+import argparse, hashlib, json, os, sys, time, urllib.error, urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import generate
 
+ORIG_GET = generate.http_get            # funcția originală, înainte de „înlocuire”
 ROOT = Path(__file__).parent
 API = "https://api.open-meteo.com/v1/forecast"
 CURRENT = "temperature_2m,apparent_temperature,weather_code,wind_speed_10m,relative_humidity_2m"
 DAILY = ("weather_code,temperature_2m_max,temperature_2m_min,apparent_temperature_max,"
          "apparent_temperature_min,precipitation_probability_max,precipitation_sum,"
          "wind_speed_10m_max,uv_index_max,sunrise,sunset")
-TIMEOUT = 45      # secunde per cerere (generate.py avea 20)
-TRIES = 4         # încercări per cerere
-MAX_AGE_H = 36    # cât de vechi poate fi un oraș luat din cache
+BROWSER_UA = {"User-Agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                             "Chrome/124.0 Safari/537.36 RaportZilnic/2.0")}
+TIMEOUT = 45          # secunde per cerere de vreme
+TRIES = 4             # încercări per cerere
+MAX_AGE_H = 36        # vârsta maximă a unui oraș luat din cache
+NEWS_MAX_AGE_H = 30   # vârsta maximă a unei categorii de știri luate din cache
+GNEWS_GAP = 2.0       # secunde minime între două cereri către Google News
+RETRY_BUDGET = [300]  # secunde totale de așteptare permise pentru reîncercările la știri
 
 
 def log(msg):
-    print(f"[vreme] {msg}", file=sys.stderr)
+    print(f"[raport] {msg}", file=sys.stderr)
 
 
 def retry(fn, what, tries=TRIES, pause=4):
@@ -45,12 +56,47 @@ def retry(fn, what, tries=TRIES, pause=4):
     raise err
 
 
+# ───────────────────────── cerere HTTP „politicoasă” (știri etc.) ─────────────────────────
+_gnews_last = [0.0]
+
+
+def polite_get(url, timeout=20):
+    err = None
+    for i in range(4):
+        if "news.google.com" in url:
+            gap = GNEWS_GAP - (time.time() - _gnews_last[0])
+            if gap > 0:
+                time.sleep(gap)
+            _gnews_last[0] = time.time()
+        try:
+            return ORIG_GET(url, timeout)
+        except urllib.error.HTTPError as e:
+            err = e
+            if e.code not in (429, 500, 502, 503, 504) or i == 3:
+                raise
+            ra = e.headers.get("Retry-After") if e.headers else None
+            delay = min(int(ra), 60) if ra and str(ra).isdigit() else 8 * (2 ** i)   # 8, 16, 32 s
+        except Exception as e:      # timeout, SSL, conexiune întreruptă
+            err = e
+            if i == 3:
+                raise
+            delay = 4 * (i + 1)
+        if RETRY_BUDGET[0] < delay:
+            raise err
+        RETRY_BUDGET[0] -= delay
+        log(f"{url[:60]}…: {str(err)[:60]} – reîncerc peste {delay}s")
+        time.sleep(delay)
+    raise err
+
+
+# ───────────────────────── vreme ─────────────────────────
+
 def query(locs):
     """Una sau mai multe locații într-o cerere; întoarce mereu o listă."""
     q = {"latitude": ",".join(str(l["lat"]) for l in locs),
          "longitude": ",".join(str(l["lon"]) for l in locs),
          "timezone": "auto", "forecast_days": 5, "current": CURRENT, "daily": DAILY}
-    raw = generate.http_get(API + "?" + urllib.parse.urlencode(q), TIMEOUT)
+    raw = ORIG_GET(API + "?" + urllib.parse.urlencode(q), TIMEOUT)
     d = json.loads(raw.decode("utf-8"))
     d = d if isinstance(d, list) else [d]
     if len(d) != len(locs):
@@ -71,7 +117,6 @@ def convert(loc, d):
             "wind": dd["wind_speed_10m_max"][i] or 0, "uv": dd["uv_index_max"][i] or 0,
             "sunrise": dd["sunrise"][i], "sunset": dd["sunset"][i],
         })
-    # valori lipsă (null) ar strica pagina: refuz datele incomplete, ca să se reîncerce / să intre cache-ul
     for k in ("temperature_2m", "apparent_temperature", "weather_code", "wind_speed_10m", "relative_humidity_2m"):
         if c.get(k) is None:
             raise ValueError(f"valoare lipsă: {k}")
@@ -84,22 +129,25 @@ def convert(loc, d):
                                 "hum": c["relative_humidity_2m"]}, "days": days}
 
 
-def load_cache():
+def load_published(filename):
+    """Citește un cache publicat la rularea anterioară (de pe GitHub Pages)."""
     repo = os.environ.get("GITHUB_REPOSITORY", "John0067/raport")
     owner, name = repo.split("/", 1)
-    url = f"https://{owner.lower()}.github.io/{name}/weather_cache.json"
+    url = f"https://{owner.lower()}.github.io/{name}/{filename}"
     try:
-        return json.loads(generate.http_get(url, 20).decode("utf-8"))
+        return json.loads(ORIG_GET(url, 20).decode("utf-8"))
     except Exception as e:
-        log(f"nu am cache anterior ({str(e)[:80]})")
+        log(f"nu am {filename} anterior ({str(e)[:70]})")
         return {}
 
 
-def from_cache(entry, loc, today_iso, now_utc):
-    """Date vechi, dar utilizabile: nu mai vechi de MAX_AGE_H și cu zile încă valabile."""
+def age_hours(iso, now_utc):
+    return (now_utc - datetime.fromisoformat(iso)).total_seconds() / 3600
+
+
+def weather_from_cache(entry, loc, today_iso, now_utc):
     try:
-        age_h = (now_utc - datetime.fromisoformat(entry["fetched"])).total_seconds() / 3600
-        if age_h > MAX_AGE_H:
+        if age_hours(entry["fetched"], now_utc) > MAX_AGE_H:
             return None
         w = dict(entry["w"])
         w["loc"] = loc
@@ -107,6 +155,10 @@ def from_cache(entry, loc, today_iso, now_utc):
         return w if w["days"] else None
     except Exception:
         return None
+
+
+def news_key(feeds):
+    return hashlib.sha1(json.dumps(feeds, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
 
 
 def main():
@@ -122,12 +174,29 @@ def main():
     tz = ZoneInfo(cfg.get("timezone", "Europe/Prague"))
     today_iso = datetime.now(tz).date().isoformat()
     now_utc = datetime.now(timezone.utc)
+    now_iso = now_utc.isoformat(timespec="seconds")
     locs = cfg["locations"]
-    cache = load_cache()
-    fresh, batch = {}, {}
 
+    # — comportament comun: User-Agent de browser, reîncercări, avertismente scurte și fără dubluri
+    generate.UA = BROWSER_UA
+    generate.http_get = polite_get
+    orig_warn, warned = generate.warn, set()
+
+    def warn(what, err):
+        s = str(err)
+        if "429" in s:
+            s = "sursă supraîncărcată temporar (429)"
+        if (what, s) in warned:
+            return
+        warned.add((what, s))
+        orig_warn(what, s)
+    generate.warn = warn
+
+    # — vreme
+    wcache = load_published("weather_cache.json")
+    w_fresh, batch = {}, {}
     try:
-        for loc, d in zip(locs, retry(lambda: query(locs), "cerere grupată")):
+        for loc, d in zip(locs, retry(lambda: query(locs), "vreme, cerere grupată")):
             try:
                 batch[loc["name"]] = convert(loc, d)
             except Exception as e:
@@ -140,26 +209,52 @@ def main():
         w = batch.get(name)
         if w is None:
             try:
-                w = retry(lambda: convert(loc, query([loc])[0]), name)
+                w = retry(lambda: convert(loc, query([loc])[0]), f"vreme {name}")
             except Exception as e:
-                old = from_cache(cache.get(name, {}), loc, today_iso, now_utc)
+                old = weather_from_cache(wcache.get(name, {}), loc, today_iso, now_utc)
                 if old is None:
                     raise
-                generate.warn(f"vreme {name}", f"date vechi din {cache[name]['fetched'][:16].replace('T', ' ')} UTC "
-                                              f"(sursa nu a răspuns: {str(e)[:50]})")
+                warn(f"vreme {name}", f"date vechi din {wcache[name]['fetched'][:16].replace('T', ' ')} UTC "
+                                      f"(sursa nu a răspuns: {str(e)[:50]})")
                 return old
-        fresh[name] = {"fetched": now_utc.isoformat(timespec="seconds"), "w": w}
+        w_fresh[name] = {"fetched": now_iso, "w": w}
         return w
-
     generate.fetch_weather = fetch_weather
+
+    # — știri: dacă o categorie rămâne goală, folosesc ultimele știri bune
+    ncache = load_published("news_cache.json")
+    n_fresh = {}
+    orig_news = generate.fetch_news_category
+
+    def fetch_news_category(feeds, n):
+        key = news_key(feeds)
+        items = orig_news(feeds, n)
+        if items:
+            n_fresh[key] = {"fetched": now_iso, "items": items}
+            return items
+        old = ncache.get(key)
+        try:
+            if old and old["items"] and age_hours(old["fetched"], now_utc) <= NEWS_MAX_AGE_H:
+                log(f"știri {key}: folosesc cache din {old['fetched'][:16]}")
+                n_fresh[key] = old
+                return old["items"]
+        except Exception:
+            pass
+        return items
+    generate.fetch_news_category = fetch_news_category
+
     generate.build(args)
 
-    keep = {n: cache[n] for n in cache if n in {l["name"] for l in locs}}
-    keep.update(fresh)
+    # — salvez cache-urile pentru rularea următoare
     out = ROOT / args.out
     out.mkdir(parents=True, exist_ok=True)
-    (out / "weather_cache.json").write_text(json.dumps(keep, ensure_ascii=False), encoding="utf-8")
-    log(f"gata: {len(fresh)}/{len(locs)} orașe proaspete")
+    wkeep = {n: wcache[n] for n in wcache if n in {l["name"] for l in locs}}
+    wkeep.update(w_fresh)
+    (out / "weather_cache.json").write_text(json.dumps(wkeep, ensure_ascii=False), encoding="utf-8")
+    nkeep = {k: v for k, v in ncache.items() if age_hours(v.get("fetched", "1970-01-01T00:00:00+00:00"), now_utc) <= 7 * 24}
+    nkeep.update(n_fresh)
+    (out / "news_cache.json").write_text(json.dumps(nkeep, ensure_ascii=False), encoding="utf-8")
+    log(f"gata: vreme {len(w_fresh)}/{len(locs)} proaspete · știri {len(n_fresh)} categorii")
 
 
 if __name__ == "__main__":
