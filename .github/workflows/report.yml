@@ -13,7 +13,12 @@ on:
     - cron: '53 14 * * *'
     - cron: '53 15 * * *'
     - cron: '41 5-19 * * *'
-  workflow_dispatch:   # buton „Run workflow” pentru rulare manuală oricând
+  workflow_dispatch:   # buton „Run workflow” pentru rulare manuală oricând (publică mereu)
+    inputs:
+      auto:
+        description: 'Apel automat (ex. cron-job.org): publică doar dacă ediția cuvenită lipsește'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -33,6 +38,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           CRON_NAME: ${{ github.event.schedule }}
+          AUTO: ${{ github.event.inputs.auto }}
           REPO: ${{ github.repository }}
         run: |
           export TZ=Europe/Prague
@@ -45,7 +51,7 @@ jobs:
           LAST_TS=0
           REASON="rulare manuală"
           ED=$([ "$H" -lt 15 ] && echo morning || echo evening)
-          if [ "$EVENT_NAME" = "schedule" ]; then
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$AUTO" = "true" ]; then
             RUN=no
             SLOT=none
             REASON="încă nu a trecut nicio oră țintă azi (prima e 06:20)"
@@ -71,7 +77,7 @@ jobs:
               fi
             fi
           fi
-          echo "event=$EVENT_NAME cron='$CRON_NAME' acum=$(date +%d.%m\ %H:%M) NOW=$NOW slot=$SLOT SLOT_TS=$SLOT_TS LAST_TS=$LAST_TS editie=$ED"
+          echo "event=$EVENT_NAME auto=$AUTO cron='$CRON_NAME' acum=$(date +%d.%m\ %H:%M) NOW=$NOW slot=$SLOT SLOT_TS=$SLOT_TS LAST_TS=$LAST_TS editie=$ED"
           echo "-> run=$RUN ($REASON)"
           echo "run=$RUN" >> "$GITHUB_OUTPUT"
           echo "edition=$ED" >> "$GITHUB_OUTPUT"
