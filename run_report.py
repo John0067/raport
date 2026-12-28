@@ -205,6 +205,31 @@ def potd_html(p):
             f'<p class="muted">{cap}</p><p class="muted tiny">{link}</p></div>')
 
 
+def jokes_for(day, n=3):
+    """n bancuri pe zi, din teme diferite, din jokes.json (scrise o dată, fără repetări până se epuizează lista)."""
+    f = ROOT / "jokes.json"
+    if not f.exists():
+        return []
+    themes = json.loads(f.read_text(encoding="utf-8"))
+    flat = []
+    for j in range(max(len(t["bancuri"]) for t in themes)):
+        if sum(j < len(t["bancuri"]) for t in themes) < 5:
+            break          # rundele aproape goale s-ar repeta pe aceeași temă
+        for t in themes:
+            if j < len(t["bancuri"]):
+                flat.append((t["tema"], t["bancuri"][j]))
+    base = day.toordinal() * n
+    return [flat[(base + k) % len(flat)] for k in range(n)]
+
+
+def jokes_html(items):
+    from html import escape as e
+    if not items:
+        return ""
+    li = "".join(f'<li><span class="src">{e(t)}</span>{e(b)}</li>' for t, b in items)
+    return f'<div class="card jokes"><h2>😄 Bancurile zilei</h2><ul class="plain">{li}</ul></div>'
+
+
 def edition_by_clock(tzname):
     h = datetime.now(ZoneInfo(tzname)).hour
     return "morning" if h < 11 else "midday" if h < 15 else "evening"
@@ -224,8 +249,9 @@ def build_page(args, potd=None):
     page = re.sub(r"<h1>(?:Bună dimineața|Bună seara)((?:, [^<]*?)?) (?:☕|🌙)</h1>",
                   lambda m: f"<h1>{word}{m.group(1)}! {emoji}</h1>", page, count=1)
     page = re.sub(r'<body class="[^"]*">', f'<body class="{ed}">', page, count=1)
-    if potd:
-        page = page.replace("<footer>", potd_html(potd) + "\n  <footer>", 1)
+    extra = (potd_html(potd) if potd else "") + jokes_html(jokes_for(datetime.now(ZoneInfo(cfg.get("timezone", "Europe/Prague"))).date()))
+    if extra:
+        page = page.replace("<footer>", extra + "\n  <footer>", 1)
     f.write_text(page, encoding="utf-8")
     return ed
 
