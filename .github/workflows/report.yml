@@ -50,7 +50,7 @@ jobs:
           SLOT_TS=0
           LAST_TS=0
           REASON="rulare manuală"
-          ED=$([ "$H" -lt 15 ] && echo morning || echo evening)
+          ED=$([ "$H" -lt 11 ] && echo morning || { [ "$H" -lt 15 ] && echo midday || echo evening; })
           if [ "$EVENT_NAME" = "schedule" ] || [ "$AUTO" = "true" ]; then
             RUN=no
             SLOT=none
@@ -60,7 +60,7 @@ jobs:
               if [ "$NOW" -ge "$TS" ]; then SLOT=$S; SLOT_TS=$TS; break; fi
             done
             if [ "$SLOT_TS" -gt 0 ]; then
-              ED=$([ "$SLOT" = "16:50" ] && echo evening || echo morning)
+              ED=$([ "$SLOT" = "16:50" ] && echo evening || { [ "$SLOT" = "13:00" ] && echo midday || echo morning; })
               LAST=""
               for TRY in 1 2 3; do
                 LAST=$(gh api "repos/$REPO/commits/gh-pages" --jq .commit.committer.date 2>/dev/null) && break
@@ -121,7 +121,7 @@ jobs:
           OWNER=$(echo "$GITHUB_REPOSITORY_OWNER" | tr 'A-Z' 'a-z')
           PAGE_URL="https://${OWNER}.github.io/${GITHUB_REPOSITORY#*/}/"
           [ -n "$NTFY_TOPIC" ] || { echo "NTFY_TOPIC nesetat – sar peste notificare"; exit 0; }
-          if [ "$EDITION" = "morning" ]; then T="☕ Raportul de zi e gata"; else T="🌙 Raportul de seară e gata"; fi
+          case "$EDITION" in morning) T="☕ Raportul de dimineață e gata";; midday) T="☀️ Raportul de prânz e gata";; *) T="🌙 Raportul de seară e gata";; esac
           MSG="Raportul tău e gata"
           [ -s site/summary.txt ] && MSG="$(cat site/summary.txt)"
           jq -n --arg topic "$NTFY_TOPIC" --arg title "$T" --arg msg "$MSG" --arg url "$PAGE_URL" \
