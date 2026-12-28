@@ -17,7 +17,7 @@ Ce face în plus față de generate.py:
 Rulare: python run_report.py   (aceleași opțiuni ca generate.py: --demo, --edition, --out)
 """
 import argparse, hashlib, json, os, sys, time, urllib.error, urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -167,14 +167,79 @@ def news_key(feeds):
     return hashlib.sha1(json.dumps(feeds, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
 
 
+# ───────────────────── ediții (dimineață / prânz / seară) și imaginea zilei ─────────────────────
+GREET = {"morning": ("Bună dimineața", "☕"), "midday": ("Bună ziua", "☀️"), "evening": ("Bună seara", "🌙")}
+POTD_MAX_AGE_H = 72
+
+
+def fetch_potd(day):
+    """Imaginea zilei de pe Wikimedia Commons (prin feed-ul Wikipedia, fără cheie API)."""
+    from html import unescape
+    import re
+    for d in (day, day - timedelta(days=1)):
+        url = f"https://en.wikipedia.org/api/rest_v1/feed/featured/{d.year}/{d.month:02d}/{d.day:02d}"
+        j = json.loads(generate.http_get(url, 30).decode("utf-8"))
+        im = j.get("image") or {}
+        src = (im.get("thumbnail") or {}).get("source") or (im.get("image") or {}).get("source")
+        if not src:
+            continue
+        clean = lambda t: re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", "", t or ""))).strip()
+        return {"date": d.isoformat(), "src": src,
+                "title": clean((im.get("title") or "").replace("File:", "").rsplit(".", 1)[0].replace("_", " ")),
+                "desc": clean((im.get("description") or {}).get("text")),
+                "artist": clean((im.get("artist") or {}).get("text")),
+                "page": im.get("file_page") or ""}
+    raise ValueError("feed fără imaginea zilei")
+
+
+def potd_html(p):
+    from html import escape as e
+    cap = e(p.get("desc") or p.get("title") or "")
+    if len(cap) > 320:
+        cap = cap[:317].rsplit(" ", 1)[0] + "…"
+    credit = "Wikimedia Commons" + (f" · {e(p['artist'])[:80]}" if p.get("artist") else "")
+    link = f'<a href="{e(p["page"], quote=True)}" target="_blank" rel="noopener">{credit}</a>' if p.get("page") else credit
+    return ('<div class="card potd"><h2>📸 Imaginea zilei</h2>'
+            f'<a href="{e(p.get("page") or p["src"], quote=True)}" target="_blank" rel="noopener">'
+            f'<img src="{e(p["src"], quote=True)}" alt="{e(p.get("title") or "Imaginea zilei", quote=True)}" loading="lazy"></a>'
+            f'<p class="muted">{cap}</p><p class="muted tiny">{link}</p></div>')
+
+
+def edition_by_clock(tzname):
+    h = datetime.now(ZoneInfo(tzname)).hour
+    return "morning" if h < 11 else "midday" if h < 15 else "evening"
+
+
+def build_page(args, potd=None):
+    """Rulează generate.build (care știe doar dimineață/seară) și adaptează pagina:
+    salut pe 3 ediții, clasa de fundal și imaginea zilei."""
+    import re
+    cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+    ed = args.edition or edition_by_clock(cfg.get("timezone", "Europe/Prague"))
+    args.edition = "evening" if ed == "evening" else "morning"
+    generate.build(args)
+    f = ROOT / args.out / "index.html"
+    page = f.read_text(encoding="utf-8")
+    word, emoji = GREET[ed]
+    page = re.sub(r"<h1>(?:Bună dimineața|Bună seara)((?:, [^<]*?)?) (?:☕|🌙)</h1>",
+                  lambda m: f"<h1>{word}{m.group(1)}! {emoji}</h1>", page, count=1)
+    page = re.sub(r'<body class="[^"]*">', f'<body class="{ed}">', page, count=1)
+    if potd:
+        page = page.replace("<footer>", potd_html(potd) + "\n  <footer>", 1)
+    f.write_text(page, encoding="utf-8")
+    return ed
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--demo", action="store_true")
-    ap.add_argument("--edition", choices=["morning", "evening"])
+    ap.add_argument("--edition", choices=["morning", "midday", "evening"])
     ap.add_argument("--out", default="site")
     args = ap.parse_args()
     if args.demo:
-        return generate.build(args)
+        demo_p = {"date": "2026-12-28", "src": "https://upload.wikimedia.org/x.jpg", "title": "Demo",
+                  "desc": "Imagine demo", "artist": "Autor", "page": "https://commons.wikimedia.org/wiki/File:Demo.jpg"}
+        return build_page(args, demo_p)
 
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
     tz = ZoneInfo(cfg.get("timezone", "Europe/Prague"))
@@ -267,7 +332,21 @@ def main():
             raise
     generate.fetch_sarbatori_ro = fetch_sarbatori_ro
 
-    generate.build(args)
+    # — imaginea zilei (cu cache; dacă nu merge deloc, secțiunea lipsește)
+    pcache = load_published("potd_cache.json")
+    potd = None
+    try:
+        potd = retry(lambda: fetch_potd(datetime.now(tz).date()), "imaginea zilei", tries=3)
+    except Exception as e:
+        if pcache.get("src") and age_hours(pcache.get("fetched", "1970-01-01T00:00:00+00:00"), now_utc) <= POTD_MAX_AGE_H:
+            log("imaginea zilei: folosesc ultima imagine salvată")
+            potd = pcache
+        else:
+            log(f"imaginea zilei: lipsește ({str(e)[:70]})")
+    if potd:
+        potd.setdefault("fetched", now_iso)
+
+    build_page(args, potd)
 
     # — salvez cache-urile pentru rularea următoare
     out = ROOT / args.out
@@ -278,6 +357,8 @@ def main():
     nkeep = {k: v for k, v in ncache.items() if age_hours(v.get("fetched", "1970-01-01T00:00:00+00:00"), now_utc) <= 7 * 24}
     nkeep.update(n_fresh)
     (out / "news_cache.json").write_text(json.dumps(nkeep, ensure_ascii=False), encoding="utf-8")
+    if potd:
+        (out / "potd_cache.json").write_text(json.dumps(potd, ensure_ascii=False), encoding="utf-8")
     if s_fresh:
         (out / "saints_cache.json").write_text(json.dumps(s_fresh, ensure_ascii=False), encoding="utf-8")
     log(f"gata: vreme {len(w_fresh)}/{len(locs)} proaspete · știri {len(n_fresh)} categorii")
